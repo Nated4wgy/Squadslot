@@ -1,1 +1,89 @@
-Get-Content -Raw 'C:\Users\DeeJa\AppData\Local\Claude-Data\anthropicpbc.claude_fnn82j28hfe8t\scratch-workspaces\7eb93701-f9a0-4471-aceb-a130c76be03c\1b1a2a3b-ac79-8074-8000-082a2b287c10\scratch-2026-12-25-b6c1c3\squadslot-checks.yml' | Set-Clipboard
+name: Checks and containers
+on:
+  pull_request:
+  push:
+    branches: [main]
+  release:
+    types: [published]
+  workflow_dispatch:
+permissions:
+  contents: read
+# A newer push replaces an unfinished run, so an older version can't publish last.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'release' }}
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+      - run: npm test
+      - run: npx playwright install --with-deps chromium webkit
+      - run: node scripts/planning-smoke.mjs --browser
+      - run: node scripts/planning-smoke.mjs --browser --webkit
+  container:
+    needs: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -t squadslot:test .
+      - name: Smoke test container
+        run: |
+          docker run -d --name squadslot-check -p 127.0.0.1:8080:8080 \
+            -e SESSION_SECRET=isolated-ci-container-secret-123456789012345 \
+            -e APP_URL=http://localhost:8080 -e AUTO_BACKUP_ENABLED=false squadslot:test
+          trap 'docker logs squadslot-check; docker rm -fv squadslot-check' EXIT
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:8080/api/health; then exit 0; fi
+            sleep 2
+          done
+          exit 1
+  publish:
+    # Only after every check has passed: each merge to main, and each full release.
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'release' && !github.event.release.prerelease)
+    needs: container
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Publish tested image
+        env:
+          EVENT: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          REPOSITORY: ${{ github.repository }}
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          IMAGE="ghcr.io/${REPOSITORY,,}"
+          if [ "$EVENT" = release ]; then
+            [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+            VERSION="$RELEASE_TAG"
+            TAGS=("$RELEASE_TAG")
+          else
+            VERSION="sha-${GITHUB_SHA::12}"
+            TAGS=("$VERSION" main)
+          fi
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$REGISTRY_USER" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          docker build --label "org.opencontainers.image.source=https://github.com/$REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            -t "$IMAGE:$VERSION" .
+          for tag in "${TAGS[@]}"; do
+            docker tag "$IMAGE:$VERSION" "$IMAGE:$tag"
+            docker push "$IMAGE:$tag"
+          done
